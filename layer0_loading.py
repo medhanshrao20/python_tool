@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Layer 0 data loader: preserve an original in private S3, convert records to Parquet,
-and publish a reconciliation manifest. This module does not clean or analyze data.
+"""Layer 0 data loader: preserve an original, convert records to Parquet,
+and save a reconciliation manifest. This module does not clean or analyze data.
 
-Install the packages needed for your formats, then run:
-  python layer0_loading.py FILE --bucket BUCKET [--region REGION]
+Local demo (active):
+  python layer0_loading.py FILE
   python layer0_loading.py --help
-AWS credentials come from the standard AWS SDK chain (profile, environment, or IAM role).
+
+AWS implementation is retained below for future use.
 """
 from __future__ import annotations
 
@@ -13,20 +14,26 @@ import argparse
 import csv
 import hashlib
 import json
-import os
+# AWS related code: reads S3 configuration from environment variables.
+# import os
 import re
+# Local-file related code: copies original files to local storage.
+import shutil
 import sqlite3
 import sys
-import tempfile
+# AWS related code: temporary files for S3 read-back and Parquet upload.
+# import tempfile
 import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from dotenv import load_dotenv
+# AWS related code: loads the AWS configuration from .env.
+# from dotenv import load_dotenv
 from typing import Any, Iterable, Iterator
 from urllib.parse import quote
 
-load_dotenv(Path(__file__).with_name(".env"))
+# AWS related code: load the S3 bucket and region settings.
+# load_dotenv(Path(__file__).with_name(".env"))
 
 
 def require(module: str, package: str | None = None) -> Any:
@@ -307,30 +314,55 @@ def records_for(path: Path, args: argparse.Namespace) -> tuple[list[str], Iterat
     raise ValueError(f"Unsupported extension {ext!r}. Supported: CSV/TXT/DAT, XLSX/XLS, JSON, XML, NC, Parquet, DB/SQLite.")
 
 
-def upload_raw(client: Any, path: Path, bucket: str, key: str, digest: str, size: int) -> None:
-    from boto3.s3.transfer import TransferConfig
-    client.upload_file(
-        str(path), bucket, key,
-        ExtraArgs={"Metadata": {"source-sha256": digest, "source-size": str(size)}, "ServerSideEncryption": "AES256"},
-        Config=TransferConfig(multipart_threshold=64 * 1024 * 1024,
-                              multipart_chunksize=64 * 1024 * 1024, max_concurrency=4),
-    )
-    head = client.head_object(Bucket=bucket, Key=key)
-    if head["ContentLength"] != size:
-        raise RuntimeError(f"S3 object size mismatch: local={size}, S3={head['ContentLength']}")
+# AWS related code: uploads the original to S3 and checks the stored size.
+# def upload_raw(client: Any, path: Path, bucket: str, key: str, digest: str, size: int) -> None:
+#     from boto3.s3.transfer import TransferConfig
+#     client.upload_file(
+#         str(path), bucket, key,
+#         ExtraArgs={"Metadata": {"source-sha256": digest, "source-size": str(size)}, "ServerSideEncryption": "AES256"},
+#         Config=TransferConfig(multipart_threshold=64 * 1024 * 1024,
+#                               multipart_chunksize=64 * 1024 * 1024, max_concurrency=4),
+#     )
+#     head = client.head_object(Bucket=bucket, Key=key)
+#     if head["ContentLength"] != size:
+#         raise RuntimeError(f"S3 object size mismatch: local={size}, S3={head['ContentLength']}")
 
 
-def verify_s3_download(client: Any, bucket: str, key: str, expected_size: int, expected_sha: str, target: Path) -> None:
-    obj = client.get_object(Bucket=bucket, Key=key)
-    digest, size = hashlib.sha256(), 0
-    with target.open("wb") as out:
-        body = obj["Body"]
-        while chunk := body.read(8 * 1024 * 1024):
-            size += len(chunk)
-            digest.update(chunk)
-            out.write(chunk)
-    if size != expected_size or digest.hexdigest() != expected_sha:
-        raise RuntimeError(f"Read-back integrity mismatch (size {size}/{expected_size}; SHA-256 {digest.hexdigest()}/{expected_sha})")
+# AWS related code: downloads the S3 original and verifies its size and SHA-256.
+# def verify_s3_download(client: Any, bucket: str, key: str, expected_size: int, expected_sha: str, target: Path) -> None:
+#     obj = client.get_object(Bucket=bucket, Key=key)
+#     digest, size = hashlib.sha256(), 0
+#     with target.open("wb") as out:
+#         body = obj["Body"]
+#         while chunk := body.read(8 * 1024 * 1024):
+#             size += len(chunk)
+#             digest.update(chunk)
+#             out.write(chunk)
+#     if size != expected_size or digest.hexdigest() != expected_sha:
+#         raise RuntimeError(f"Read-back integrity mismatch (size {size}/{expected_size}; SHA-256 {digest.hexdigest()}/{expected_sha})")
+
+
+# Local-file related code: preserve the original bytes in local storage.
+def copy_raw_local(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if source == target:
+        return
+    temporary = target.with_name(f".{uuid.uuid4().hex}.tmp")
+    try:
+        shutil.copyfile(source, temporary)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+# Local-file related code: verify the stored original's size and SHA-256.
+def verify_local_original(path: Path, expected_size: int, expected_sha: str) -> None:
+    size, digest = sha256_file(path)
+    if size != expected_size or digest != expected_sha:
+        raise RuntimeError(
+            f"Local integrity mismatch (size {size}/{expected_size}; "
+            f"SHA-256 {digest}/{expected_sha})"
+        )
 
 
 def iter_batches(rows: Iterator[dict[str, Any]], seed_names: list[str], batch_size: int) -> Iterator[tuple[list[str], list[dict[str, Any]]]]:
@@ -351,109 +383,226 @@ def iter_batches(rows: Iterator[dict[str, Any]], seed_names: list[str], batch_si
         yield names, pending
 
 
-def run(args: argparse.Namespace) -> dict[str, Any]:
-    boto3 = require("boto3")
+def update_record_digest(digest: Any, values: Iterable[Any]) -> None:
+    """Hash an ordered record, preserving nulls, strings and field boundaries."""
+    encoded = json.dumps(list(values), ensure_ascii=False, separators=(",", ":"))
+    digest.update(encoded.encode("utf-8") + b"\n")
+
+
+# AWS related code: coordinates S3 preservation, read-back verification, Parquet upload, and manifest upload.
+# def run_aws(args: argparse.Namespace) -> dict[str, Any]:
+#     boto3 = require("boto3")
+#     pa = require("pyarrow")
+#     pq = require("pyarrow.parquet")
+#     source = args.file.resolve()
+#     if not source.is_file():
+#         raise FileNotFoundError(source)
+#     bucket = args.bucket or os.getenv("LAYER0_S3_BUCKET")
+#     if not bucket:
+#         raise ValueError("Set LAYER0_S3_BUCKET or pass --bucket.")
+#     region = args.region or os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
+#     client = boto3.client("s3", region_name=region)
+#     dataset_id = uuid.uuid4().hex
+#     prefix = args.prefix.strip("/")
+#     size, digest = sha256_file(source)
+#     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", source.name)
+#     raw_key = f"{prefix}/raw/{digest[:2]}/{digest}/{safe_name}" if prefix else f"raw/{digest[:2]}/{digest}/{safe_name}"
+#     base = f"{prefix}/prepared/{dataset_id}" if prefix else f"prepared/{dataset_id}"
+#     manifest_key = f"{prefix}/manifests/{dataset_id}.json" if prefix else f"manifests/{dataset_id}.json"
+#     report: dict[str, Any] = {
+#         "dataset_id": dataset_id, "status": "started", "created_utc": datetime.now(timezone.utc).isoformat(),
+#         "source": {"filename": source.name, "size_bytes": size, "sha256": digest},
+#         "storage": {"bucket": bucket, "raw_key": raw_key, "prepared_prefix": base},
+#         "counts": {"read": 0, "accepted": 0, "quarantined": 0, "intentionally_skipped": args.skip_rows},
+#         "warnings": [], "parquet_objects": [],
+#     }
+#     with tempfile.TemporaryDirectory(prefix="layer0_") as work:
+#         verified = Path(work) / safe_name
+#         parquet_path = Path(work) / "part-00000.parquet"
+#         try:
+#             upload_raw(client, source, bucket, raw_key, digest, size)
+#             verify_s3_download(client, bucket, raw_key, size, digest, verified)
+#             seed, rows, meta = records_for(verified, args)
+#             report["source"].update(meta)
+#             writer = None
+#             output_rows = 0
+#             for names, batch in iter_batches(iter(rows), seed, args.batch_size):
+#                 # Store every source field as text to preserve lexical values. Full
+#                 # decoded row JSON remains available in _raw_record_json.
+#                 fields = clean_names(names + (["_raw_record_json"] if "_raw_record_json" not in names else []))
+#                 arrays = []
+#                 for name in fields:
+#                     values = []
+#                     for row in batch:
+#                         value = row.get(name)
+#                         if name == "_raw_record_json":
+#                             value = row.get(name)
+#                         values.append(None if value is None else json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value)
+#                     arrays.append(pa.array(values, type=pa.string()))
+#                 table = pa.Table.from_arrays(arrays, names=fields)
+#                 if writer is None:
+#                     output_names = fields
+#                     writer = pq.ParquetWriter(parquet_path, table.schema, compression="zstd")
+#                     report["schema"] = [{"name": n, "stored_type": "string"} for n in fields]
+#                 else:
+#                     # Keys first seen later remain intact in _raw_record_json.
+#                     table = pa.Table.from_arrays(
+#                         [pa.array([None if row.get(name) is None else
+#                                    (json.dumps(row[name], ensure_ascii=False) if not isinstance(row[name], str) else row[name])
+#                                    for row in batch], type=pa.string()) for name in output_names],
+#                         names=output_names)
+#                 writer.write_table(table)
+#                 output_rows += len(batch)
+#                 report["counts"]["read"] += len(batch)
+#                 report["counts"]["accepted"] += len(batch)
+#                 report.setdefault("batches", []).append(len(batch))
+#             if writer:
+#                 writer.close()
+#                 part_key = f"{base}/part-00000.parquet"
+#                 client.upload_file(str(parquet_path), bucket, part_key)
+#                 report["parquet_objects"].append(part_key)
+#                 report["counts"]["prepared_rows"] = output_rows
+#                 report["counts"]["columns"] = len(report.get("schema", []))
+#             else:
+#                 report["counts"]["prepared_rows"] = 0
+#                 report["counts"]["columns"] = 0
+#                 report["warnings"].append("No data records found.")
+#             if report["counts"]["read"] != report["counts"]["accepted"] + report["counts"]["quarantined"]:
+#                 raise RuntimeError("Record accounting did not reconcile.")
+#             report["status"] = "complete"
+#         except Exception as exc:
+#             report["status"] = "failed"
+#             report["error"] = f"{type(exc).__name__}: {exc}"
+#             raise
+#         finally:
+#             try:
+#                 payload = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+#                 client.put_object(Bucket=bucket, Key=manifest_key, Body=payload,
+#                                   ContentType="application/json")
+#             except Exception as manifest_exc:
+#                 report["manifest_error"] = str(manifest_exc)
+#                 if report["status"] == "complete":
+#                     report["status"] = "failed_manifest"
+#     report["manifest_key"] = manifest_key
+#     return report
+
+
+# Local-file related code: run the complete Layer 0 demo using local storage.
+def run_local(args: argparse.Namespace) -> dict[str, Any]:
     pa = require("pyarrow")
     pq = require("pyarrow.parquet")
     source = args.file.resolve()
     if not source.is_file():
         raise FileNotFoundError(source)
-    bucket = args.bucket or os.getenv("LAYER0_S3_BUCKET")
-    if not bucket:
-        raise ValueError("Set LAYER0_S3_BUCKET or pass --bucket.")
-    region = args.region or os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
-    client = boto3.client("s3", region_name=region)
+
+    storage_root = Path(__file__).resolve().parent / "original-datasets"
     dataset_id = uuid.uuid4().hex
-    prefix = args.prefix.strip("/")
     size, digest = sha256_file(source)
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", source.name)
-    raw_key = f"{prefix}/raw/{digest[:2]}/{digest}/{safe_name}" if prefix else f"raw/{digest[:2]}/{digest}/{safe_name}"
-    base = f"{prefix}/prepared/{dataset_id}" if prefix else f"prepared/{dataset_id}"
-    manifest_key = f"{prefix}/manifests/{dataset_id}.json" if prefix else f"manifests/{dataset_id}.json"
+    raw_key = f"raw/{digest[:2]}/{digest}/{safe_name}"
+    base = f"layer0/prepared/{dataset_id}"
+    manifest_key = f"layer0/manifests/{dataset_id}.json"
+    original = storage_root / raw_key
+    parquet_path = storage_root / base / "data.parquet"
+    manifest_path = storage_root / manifest_key
     report: dict[str, Any] = {
         "dataset_id": dataset_id, "status": "started", "created_utc": datetime.now(timezone.utc).isoformat(),
         "source": {"filename": source.name, "size_bytes": size, "sha256": digest},
-        "storage": {"bucket": bucket, "raw_key": raw_key, "prepared_prefix": base},
+        "storage": {"root": str(storage_root), "raw_key": raw_key, "prepared_prefix": base},
         "counts": {"read": 0, "accepted": 0, "quarantined": 0, "intentionally_skipped": args.skip_rows},
-        "warnings": [], "parquet_objects": [],
+        "warnings": [], "parquet_objects": [], "manifest_key": manifest_key,
     }
-    with tempfile.TemporaryDirectory(prefix="layer0_") as work:
-        verified = Path(work) / safe_name
-        parquet_path = Path(work) / "part-00000.parquet"
+
+    storage_root.mkdir(parents=True, exist_ok=True)
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        copy_raw_local(source, original)
+        verify_local_original(original, size, digest)
+        seed, rows, meta = records_for(original, args)
+        report["source"].update(meta)
+        # Local-file related code: calculate the Layer 1 baseline from parsed source records.
+        record_digest = hashlib.sha256()
+        writer = None
         try:
-            upload_raw(client, source, bucket, raw_key, digest, size)
-            verify_s3_download(client, bucket, raw_key, size, digest, verified)
-            seed, rows, meta = records_for(verified, args)
-            report["source"].update(meta)
-            writer = None
-            output_rows = 0
             for names, batch in iter_batches(iter(rows), seed, args.batch_size):
-                # Store every source field as text to preserve lexical values. Full
-                # decoded row JSON remains available in _raw_record_json.
+                # Preserve source fields as text and retain complete decoded row JSON.
                 fields = clean_names(names + (["_raw_record_json"] if "_raw_record_json" not in names else []))
-                arrays = []
-                for name in fields:
-                    values = []
-                    for row in batch:
-                        value = row.get(name)
-                        if name == "_raw_record_json":
-                            value = row.get(name)
-                        values.append(None if value is None else json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value)
-                    arrays.append(pa.array(values, type=pa.string()))
-                table = pa.Table.from_arrays(arrays, names=fields)
                 if writer is None:
                     output_names = fields
+                for row in batch:
+                    update_record_digest(record_digest, (
+                        None if row.get(name) is None else
+                        (json.dumps(row[name], ensure_ascii=False) if not isinstance(row[name], str) else row[name])
+                        for name in output_names
+                    ))
+                table = pa.Table.from_arrays(
+                    [pa.array([None if row.get(name) is None else
+                               (json.dumps(row[name], ensure_ascii=False) if not isinstance(row[name], str) else row[name])
+                               for row in batch], type=pa.string()) for name in output_names],
+                    names=output_names)
+                if writer is None:
+                    parquet_path.parent.mkdir(parents=True, exist_ok=True)
                     writer = pq.ParquetWriter(parquet_path, table.schema, compression="zstd")
-                    report["schema"] = [{"name": n, "stored_type": "string"} for n in fields]
-                else:
-                    # Keys first seen later remain intact in _raw_record_json.
-                    table = pa.Table.from_arrays(
-                        [pa.array([None if row.get(name) is None else
-                                   (json.dumps(row[name], ensure_ascii=False) if not isinstance(row[name], str) else row[name])
-                                   for row in batch], type=pa.string()) for name in output_names],
-                        names=output_names)
+                    report["schema"] = [{"name": n, "stored_type": "string"} for n in output_names]
                 writer.write_table(table)
-                output_rows += len(batch)
                 report["counts"]["read"] += len(batch)
                 report["counts"]["accepted"] += len(batch)
                 report.setdefault("batches", []).append(len(batch))
-            if writer:
-                writer.close()
-                part_key = f"{base}/part-00000.parquet"
-                client.upload_file(str(parquet_path), bucket, part_key)
-                report["parquet_objects"].append(part_key)
-                report["counts"]["prepared_rows"] = output_rows
-                report["counts"]["columns"] = len(report.get("schema", []))
-            else:
-                report["counts"]["prepared_rows"] = 0
-                report["counts"]["columns"] = 0
-                report["warnings"].append("No data records found.")
-            if report["counts"]["read"] != report["counts"]["accepted"] + report["counts"]["quarantined"]:
-                raise RuntimeError("Record accounting did not reconcile.")
-            report["status"] = "complete"
-        except Exception as exc:
-            report["status"] = "failed"
-            report["error"] = f"{type(exc).__name__}: {exc}"
-            raise
         finally:
-            try:
-                payload = json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
-                client.put_object(Bucket=bucket, Key=manifest_key, Body=payload,
-                                  ContentType="application/json")
-            except Exception as manifest_exc:
-                report["manifest_error"] = str(manifest_exc)
-                if report["status"] == "complete":
-                    report["status"] = "failed_manifest"
-    report["manifest_key"] = manifest_key
+            if writer is not None:
+                writer.close()
+
+        if writer is not None:
+            report["counts"]["prepared_rows"] = pq.read_metadata(parquet_path).num_rows
+            report["counts"]["columns"] = len(report["schema"])
+            report["parquet_objects"].append(f"{base}/data.parquet")
+        else:
+            # Local-file related code: preserve the schema even for an empty dataset.
+            output_names = clean_names(seed + (["_raw_record_json"] if "_raw_record_json" not in seed else []))
+            report["schema"] = [{"name": n, "stored_type": "string"} for n in output_names]
+            parquet_path.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.Table.from_arrays([pa.array([], type=pa.string()) for _ in output_names], names=output_names), parquet_path, compression="zstd")
+            report["parquet_objects"].append(f"{base}/data.parquet")
+            report["counts"]["prepared_rows"] = 0
+            report["counts"]["columns"] = len(output_names)
+            report["warnings"].append("No data records found.")
+
+        counts = report["counts"]
+        if counts["read"] != counts["accepted"] + counts["quarantined"] or counts["prepared_rows"] != counts["accepted"]:
+            raise RuntimeError("Record accounting did not reconcile.")
+        report["integrity_baseline"] = {
+            "version": 1,
+            "record_count": counts["read"],
+            "column_count": len(output_names),
+            "column_names": output_names,
+            "column_types": ["VARCHAR"] * len(output_names),
+            "records_sha256": record_digest.hexdigest(),
+        }
+        report["status"] = "complete"
+    except Exception as exc:
+        report["status"] = "failed"
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        try:
+            manifest_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as manifest_exc:
+            report["manifest_error"] = str(manifest_exc)
+            if report["status"] == "complete":
+                report["status"] = "failed_manifest"
     return report
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Preserve and integrity-check an original file in S3; stream records to Parquet.")
+    # AWS related code: S3 command-line description.
+    # p = argparse.ArgumentParser(description="Preserve and integrity-check an original file in S3; stream records to Parquet.")
+    # Local-file related code: local demo command-line description.
+    p = argparse.ArgumentParser(description="Preserve and integrity-check an original file locally; stream records to Parquet.")
     p.add_argument("file", type=Path, help="Input file")
-    p.add_argument("--bucket", help="Private S3 bucket (or LAYER0_S3_BUCKET)")
-    p.add_argument("--region", help="AWS region (or AWS_REGION)")
-    p.add_argument("--prefix", default=os.getenv("LAYER0_S3_PREFIX", "layer0"), help="S3 key prefix")
+    # AWS related code: S3 destination arguments.
+    # p.add_argument("--bucket", help="Private S3 bucket (or LAYER0_S3_BUCKET)")
+    # p.add_argument("--region", help="AWS region (or AWS_REGION)")
+    # p.add_argument("--prefix", default=os.getenv("LAYER0_S3_PREFIX", "layer0"), help="S3 key prefix")
     p.add_argument("--batch-size", type=int, default=50_000)
     p.add_argument("--encoding", default="utf-8-sig")
     p.add_argument("--delimiter", help=r"Delimited text separator, e.g. ',' ';' '\t' or '|'")
@@ -475,7 +624,10 @@ def main() -> int:
         print("ERROR: --batch-size must be positive and --skip-rows cannot be negative.", file=sys.stderr)
         return 2
     try:
-        report = run(args)
+        # AWS related code: start the S3 workflow.
+        # report = run_aws(args)
+        # Local-file related code: start the local demo workflow.
+        report = run_local(args)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report["status"] == "complete" else 1
     except Exception as exc:
