@@ -31,6 +31,7 @@ def find_python_caches(project_root: Path):
 
 def main() -> int:
     project_root = Path(__file__).resolve().parent
+    # Includes all layer results and layer1/pipeline_runs execution logs.
     # Add new generated result locations here as future layers are implemented.
     results_folders = [project_root / "original-datasets"]
     failed = False

@@ -532,7 +532,7 @@ def analyze_column(connection: Any, parquet: Path, name: str, entry: dict[str, A
 
 def run_local(manifest_path: Path, storage_root: Path, settings: dict[str, Any], limits: dict[str, Any],
               validate_units: Callable[[list[dict[str, Any]]], dict[str, Any]], prompt: Callable[[str], str] = input,
-              series_index: int | None = None) -> dict[str, Any]:
+              series_index: int | None = None, quiet: bool = False) -> dict[str, Any]:
     import duckdb
     from layer1_analysis import plot_directory
     from unit_metadata import update_profile_metadata
@@ -584,10 +584,21 @@ def run_local(manifest_path: Path, storage_root: Path, settings: dict[str, Any],
                     raise RuntimeError("QC source row count differs from the verified structural report.")
                 report["total_rows"] = total_rows
                 for i, name in enumerate(selected, 1):
-                    print(f"QC measurement {i}/{len(selected)}: {name}")
+                    if quiet:
+                        completed = i - 1
+                        if sys.stdout.isatty():
+                            percent = round(100 * completed / len(selected))
+                            filled = round(20 * completed / len(selected))
+                            print(f"\r  Measurement QC [{'#' * filled}{'-' * (20 - filled)}] {percent:3d}% ({completed}/{len(selected)})", end="", flush=True)
+                        elif completed == 0:
+                            print(f"  Calculating QC for {len(selected)} measurements.", flush=True)
+                    else:
+                        print(f"QC measurement {i}/{len(selected)}: {name}")
                     result = analyze_column(connection, parquet, name, metadata["columns"][name], settings, limits.get(name, {}),
                         total_rows, stream, rolling_stream, plot_directory(output / "plots", name) / "measurement_qc.png")
                     report["columns"].append(result)
+                if quiet and selected and sys.stdout.isatty():
+                    print(f"\r  Measurement QC [{'#' * 20}] 100% ({len(selected)}/{len(selected)})", flush=True)
             temporary_issues.replace(issue_path)
             temporary_rolling.replace(rolling_path)
             with duckdb.connect() as connection:
@@ -638,6 +649,7 @@ def main() -> int:
     parser.add_argument("dataset", nargs="?", help="Layer 0 dataset ID or manifest path (default: latest import)")
     parser.add_argument("--limits-file", type=Path, help="JSON object keyed by column; min/max/max_rate_per_hour/missing_tokens/stuck_tolerance in canonical units")
     parser.add_argument("--time-series-index", type=int, help="One-based temporal series selection")
+    parser.add_argument("--quiet", action="store_true", help="Show interactive prompts and concise QC progress without printing the full report")
     for key, default in DEFAULT_SETTINGS.items():
         if key == "window_hours":
             parser.add_argument("--window-hours", type=float, help="Optional window override; otherwise prompted in the terminal")
@@ -657,12 +669,15 @@ def main() -> int:
         manifest_path = find_manifest(storage, args.dataset)
         if settings["window_hours"] is None:
             settings["window_hours"] = prompt_window_hours()
-        report = run_local(manifest_path, storage, settings, limits, lambda columns: validate_manual_units(columns, model, key), series_index=args.time_series_index)
+        report = run_local(manifest_path, storage, settings, limits, lambda columns: validate_manual_units(columns, model, key), series_index=args.time_series_index, quiet=args.quiet)
     except Exception as exc:
         print(f"Measurement QC failed: {exc}", file=sys.stderr)
         return 1
-    print("LAYER 1 - MEASUREMENT-SPECIFIC QUALITY CONTROL")
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if not args.quiet:
+        print("LAYER 1 - MEASUREMENT-SPECIFIC QUALITY CONTROL")
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    elif report["status"] != "complete":
+        print(f"Measurement QC stopped: {report.get('error', report['status'])}", file=sys.stderr)
     return 0 if report["status"] == "complete" else 1
 
 
