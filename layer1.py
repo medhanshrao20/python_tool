@@ -159,7 +159,7 @@ def infer_column_role(name: str, inferred_type: str) -> str:
 
 def temporal_hint(name: str, inferred_type: str) -> str:
     """Identify obvious temporal fields, including numeric hour components."""
-    normalized = "_".join(name.lower().replace("/", " ").replace("-", " ").replace("_", " ").split())
+    normalized = "_".join(name.lower().split("(", 1)[0].replace("/", " ").replace("-", " ").replace("_", " ").split())
     if inferred_type == "TIMESTAMP" or normalized in {"datetime", "date_time", "timestamp", "time_stamp"} or normalized.endswith(("_timestamp", "_datetime")):
         return "timestamp"
     if inferred_type == "DATE" or normalized == "date" or normalized.endswith("_date"):
@@ -168,6 +168,8 @@ def temporal_hint(name: str, inferred_type: str) -> str:
         return "hour"
     if normalized in {"minute", "minutes", "min", "minute_of_hour"}:
         return "minute"
+    if normalized in {"jul", "julian_day", "day_of_year", "doy"}:
+        return "day_of_year"
     if normalized == "time" or normalized.endswith("_time"):
         return "time"
     return "none"
@@ -193,11 +195,13 @@ def profile_structure(parquet_path: Path) -> dict[str, Any]:
                          AND isfinite(TRY_CAST(value AS DOUBLE)) THEN 'DOUBLE'
                     WHEN regexp_full_match(value, '[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}')
                          AND TRY_CAST(value AS DATE) IS NOT NULL THEN 'DATE'
-                    WHEN try_strptime(value, ['%d/%m/%Y', '%d-%m-%Y', '%d.%m.%Y', '%Y/%m/%d']) IS NOT NULL THEN 'DATE'
+                    WHEN try_strptime(value, ['%d/%m/%Y', '%d-%m-%Y', '%d.%m.%Y', '%m/%d/%Y', '%m-%d-%Y', '%m.%d.%Y', '%Y/%m/%d']) IS NOT NULL THEN 'DATE'
                     WHEN regexp_matches(value, '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}[T ][0-9]{{2}}:[0-9]{{2}}')
                          AND TRY_CAST(value AS TIMESTAMPTZ) IS NOT NULL THEN 'TIMESTAMP'
                     WHEN try_strptime(value, ['%d/%m/%Y %H:%M', '%d/%m/%Y %H:%M:%S', '%d/%m/%Y %H:%M:%S.%f',
                          '%d-%m-%Y %H:%M', '%d-%m-%Y %H:%M:%S', '%d.%m.%Y %H:%M', '%d.%m.%Y %H:%M:%S',
+                         '%m/%d/%Y %H:%M', '%m/%d/%Y %H:%M:%S', '%m/%d/%Y %H:%M:%S.%f',
+                         '%m-%d-%Y %H:%M', '%m-%d-%Y %H:%M:%S', '%m.%d.%Y %H:%M', '%m.%d.%Y %H:%M:%S',
                          '%Y/%m/%d %H:%M', '%Y/%m/%d %H:%M:%S']) IS NOT NULL THEN 'TIMESTAMP'
                     WHEN (starts_with(value, '{{') OR starts_with(value, '['))
                          AND json_valid(value) THEN 'JSON'
@@ -473,6 +477,15 @@ def main() -> int:
         print("LAYER 1 - STRUCTURAL PROFILING")
         print(json.dumps(structural_report, ensure_ascii=False, indent=2))
         if structural_report["status"] != "complete":
+            return 1
+        from unit_metadata import metadata_path, update_profile_metadata
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            unit_report = update_profile_metadata(storage_root, structural_report, manifest)
+            print("LAYER 1 - UNIT METADATA")
+            print(json.dumps({**unit_report, "metadata_path": str(metadata_path(storage_root, manifest_path.stem))}, ensure_ascii=False, indent=2))
+        except Exception as exc:
+            print(f"Unit metadata validation failed: {exc}", file=sys.stderr)
             return 1
         completeness_report = run_completeness_profiling(structural_report, storage_root)
         print("LAYER 1 - COMPLETENESS PROFILING")

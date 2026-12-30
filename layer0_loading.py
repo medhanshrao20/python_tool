@@ -171,6 +171,18 @@ def records_for(path: Path, args: argparse.Namespace) -> tuple[list[str], Iterat
     if ext in {".csv", ".txt", ".dat"}:
         names, rows = text_rows(path, args)
         meta["delimiter"] = "fixed-width" if args.widths else (args.delimiter or "detected")
+        if args.skip_rows and not args.widths:
+            from unit_metadata import unit_row_evidence
+            with path.open("r", encoding=args.encoding, errors="replace", newline="") as stream:
+                reader = csv.reader(stream, delimiter=detect_delimiter(path, args.encoding, args.delimiter))
+                declared = {}
+                for _ in range(args.skip_rows):
+                    line = next(reader, [])
+                    if len(line) == len(names):
+                        for name, evidence in unit_row_evidence(names, line, "skipped_unit_header_row").items():
+                            declared.setdefault(name, []).extend(evidence)
+                if declared:
+                    meta["declared_units"] = declared
         return names, rows, meta
 
     if ext == ".xlsx":
@@ -220,6 +232,24 @@ def records_for(path: Path, args: argparse.Namespace) -> tuple[list[str], Iterat
         pq = require("pyarrow.parquet")
         parquet = pq.ParquetFile(path)
         names = parquet.schema_arrow.names
+        # Preserve explicit source Parquet units before writing the all-string prepared schema.
+        declared = {}
+        for field in parquet.schema_arrow:
+            for key in (b"unit", b"units"):
+                if field.metadata and key in field.metadata:
+                    declared.setdefault(field.name, []).append({"value": field.metadata[key].decode("utf-8", errors="replace"), "origin": "parquet_field_metadata"})
+        schema_metadata = parquet.schema_arrow.metadata or {}
+        if b"units" in schema_metadata:
+            try:
+                units = json.loads(schema_metadata[b"units"])
+                if isinstance(units, dict):
+                    for name, unit in units.items():
+                        if name in names and isinstance(unit, str):
+                            declared.setdefault(name, []).append({"value": unit, "origin": "parquet_schema_metadata"})
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if declared:
+            meta["declared_units"] = declared
         def parquet_rows() -> Iterator[dict[str, Any]]:
             for batch in parquet.iter_batches(batch_size=args.batch_size):
                 cols = batch.to_pydict()
@@ -292,6 +322,13 @@ def records_for(path: Path, args: argparse.Namespace) -> tuple[list[str], Iterat
         meta["dimensions"] = dict(ds.sizes)
         meta["selected_dimension"] = dim
         names = list(ds.variables)
+        declared = {}
+        for name in names:
+            unit = ds[name].attrs.get("units") or ds[name].encoding.get("units")
+            if unit is not None:
+                declared[name] = [{"value": str(unit), "origin": "netcdf_variable_metadata"}]
+        if declared:
+            meta["declared_units"] = declared
         def nc_rows() -> Iterator[dict[str, Any]]:
             try:
                 for start in range(0, ds.sizes[dim], args.batch_size):
@@ -578,6 +615,10 @@ def run_local(args: argparse.Namespace) -> dict[str, Any]:
             "column_types": ["VARCHAR"] * len(output_names),
             "records_sha256": record_digest.hexdigest(),
         }
+        # Local-file related code: persist deterministic unit evidence for later layers.
+        from unit_metadata import create_metadata
+        create_metadata(storage_root, dataset_id, parquet_path, output_names, report["source"])
+        report["metadata_key"] = f"layer0/metadata/{dataset_id}.json"
         report["status"] = "complete"
     except Exception as exc:
         report["status"] = "failed"

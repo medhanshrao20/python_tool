@@ -260,7 +260,7 @@ def run_local(manifest_path: Path, storage_root: Path) -> dict[str, Any]:
             time_series_path = profile_dir / "time_series" / "time_series.json"
             time_report = {"dataset_id": dataset_id, "created_utc": datetime.now(timezone.utc).isoformat(),
                            "status": "complete", "report_path": str(time_series_path),
-                           **profile_time_series(connection, parquet_path, source_columns, decisions, total_rows)}
+                           **profile_time_series(connection, parquet_path, source_columns, decisions, total_rows, time_series_path.parent)}
             time_series_path.parent.mkdir(parents=True, exist_ok=True)
             time_series_path.write_text(json.dumps(time_report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
             report["time_series_report"] = str(time_series_path)
