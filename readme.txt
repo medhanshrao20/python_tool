@@ -1,7 +1,7 @@
 to delete existing results: python delete_results.L0.py
 
 run all six stages: python run.py "D:\Drive D\projects all mixed\vayumitra\stats\data_stats\hourly.csv"
-or run python run.py and enter the dataset path when prompted.
+the dataset path is required for a new run.
 resume a stopped pipeline: python run.py --resume <dataset_id>
 
 Individual commands:

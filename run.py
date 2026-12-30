@@ -268,7 +268,7 @@ def run_pipeline(args: argparse.Namespace, loader_options: list[str], project: P
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
         epilog="Other Layer 0 file-format arguments, such as --delimiter, --sheet and --record-tag, are forwarded to the loader.")
-    parser.add_argument("file", nargs="?", type=Path, help="Input dataset (prompted if omitted)")
+    parser.add_argument("file", nargs="?", type=Path, help="Input dataset path (required for a new run)")
     parser.add_argument("--resume", help="Resume existing dataset ID from the first incomplete stage")
     parser.add_argument("--batch-size", type=int, help="Layer 0 and Layer 1 batch size")
     parser.add_argument("--window-hours", type=float, help="QC rolling window; defaults to a terminal prompt")
@@ -286,13 +286,7 @@ def main() -> int:
         parser.error("--resume cannot be combined with a new input file or Layer 0 format options.")
     if not args.resume:
         if args.file is None:
-            try:
-                entered = input("Dataset file path: ").strip().strip('\"\'')
-            except (EOFError, KeyboardInterrupt):
-                parser.error("Dataset path is required.")
-            if not entered:
-                parser.error("Dataset path is required.")
-            args.file = Path(entered)
+            parser.error('Dataset path is required. Usage: python run.py "<dataset path>"')
         args.file = args.file.expanduser().resolve()
         if not args.file.is_file():
             parser.error(f"Dataset file does not exist: {args.file}")
